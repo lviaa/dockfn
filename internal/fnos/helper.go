@@ -70,7 +70,29 @@ type Helper struct {
 	ReadProcessCgroup           func(int) ([]byte, error)
 	ReadPIDNamespace            func(int) (string, error)
 	CommandTimeout              time.Duration
-	mu                          sync.Mutex
+	// fnpack 1.3+ signs with an imported developer certificate by default and
+	// fails with "no signing certificate configured" when none exists, while
+	// fnpack 1.2.x rejects an unknown --nosign flag. Generated entry shells are
+	// always local-only packages, which is the documented --nosign use case,
+	// so probe the installed flag set once and pass --nosign when supported.
+	fnpackProbeOnce sync.Once
+	fnpackNoSign    bool
+	mu              sync.Mutex
+}
+
+// fnpackBuildArguments returns the build argument list for the installed
+// fnpack. The probe failure path keeps the historical argument list so older
+// fnpack releases behave exactly as before.
+func (h *Helper) fnpackBuildArguments(ctx context.Context, source string) []string {
+	arguments := []string{"build", "-d", source}
+	h.fnpackProbeOnce.Do(func() {
+		output, err := h.runner().Run(ctx, "", h.Fnpack, "build", "--help")
+		h.fnpackNoSign = err == nil && strings.Contains(string(output), "--nosign")
+	})
+	if h.fnpackNoSign {
+		arguments = append(arguments, "--nosign")
+	}
+	return arguments
 }
 
 // WebProbeResult is the bounded, read-only metadata collected from one local
@@ -222,7 +244,7 @@ func (h *Helper) install(ctx context.Context, action string, input actionRequest
 		return actionResponse{}, err
 	}
 	stage = "fnpack-build"
-	output, runErr := h.runner().Run(ctx, outputDir, h.Fnpack, "build", "-d", source)
+	output, runErr := h.runner().Run(ctx, outputDir, h.Fnpack, h.fnpackBuildArguments(ctx, source)...)
 	if runErr != nil {
 		return actionResponse{}, fmt.Errorf("fnpack build failed: %s", redact(output))
 	}

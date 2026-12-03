@@ -22,12 +22,13 @@ import (
 )
 
 type helperRunner struct {
-	mu                 sync.Mutex
-	registrations      map[string]registration
-	calls              []string
-	failNewInstall     bool
-	failRestoreInstall bool
-	artifactNames      []string
+	mu                   sync.Mutex
+	registrations        map[string]registration
+	calls                []string
+	failNewInstall       bool
+	failRestoreInstall   bool
+	artifactNames        []string
+	fnpackSupportsNoSign bool
 }
 
 func (r *helperRunner) Run(_ context.Context, directory, name string, arguments ...string) ([]byte, error) {
@@ -36,7 +37,18 @@ func (r *helperRunner) Run(_ context.Context, directory, name string, arguments 
 	r.calls = append(r.calls, filepath.Base(name)+" "+strings.Join(arguments, " "))
 	switch filepath.Base(name) {
 	case "fnpack":
-		source := arguments[len(arguments)-1]
+		if len(arguments) > 0 && arguments[len(arguments)-1] == "--help" {
+			if r.fnpackSupportsNoSign {
+				return []byte("Flags:\n      --nosign             Skip package signing. For local debugging only."), nil
+			}
+			return []byte("Flags:\n  -d, --directory string   Directory of the application source"), nil
+		}
+		source := ""
+		for i, argument := range arguments {
+			if argument == "-d" && i+1 < len(arguments) {
+				source = arguments[i+1]
+			}
+		}
 		manifest, err := os.ReadFile(filepath.Join(source, "manifest"))
 		if err != nil {
 			return nil, err
@@ -637,5 +649,49 @@ func TestExecRunnerProvidesWritableHome(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "PATH=/usr/local/sbin") {
 		t.Fatalf("expected allow-listed PATH, got %q", output)
+	}
+}
+
+func TestHelperPassesNoSignOnlyWhenFnpackSupportsIt(t *testing.T) {
+	tests := []struct {
+		name       string
+		supports   bool
+		wantNoSign bool
+	}{
+		{name: "fnpack 1.3+ supports --nosign", supports: true, wantNoSign: true},
+		{name: "fnpack 1.2.x rejects unknown flags", supports: false, wantNoSign: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			helper, spec, relative, runner := helperFixtureWithAppName(t, "dkfn.fn16t-bt")
+			runner.fnpackSupportsNoSign = test.supports
+			helper.DesktopEntryVerifier = func(string, string, app.AppSpec) error { return nil }
+			if _, err := helper.install(context.Background(), "install", actionRequest{
+				AppName: spec.AppName, SourceRelative: relative,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			buildCalls := 0
+			for _, call := range runner.calls {
+				if strings.HasPrefix(call, "fnpack build") && !strings.HasSuffix(call, " --help") {
+					buildCalls++
+					if hasNoSign := strings.HasSuffix(call, " --nosign"); hasNoSign != test.wantNoSign {
+						t.Fatalf("build call %q: --nosign present = %v, want %v", call, hasNoSign, test.wantNoSign)
+					}
+				}
+			}
+			if buildCalls != 1 {
+				t.Fatalf("build calls = %d, want 1: %#v", buildCalls, runner.calls)
+			}
+			probes := 0
+			for _, call := range runner.calls {
+				if call == "fnpack build --help" {
+					probes++
+				}
+			}
+			if probes != 1 {
+				t.Fatalf("--nosign capability probes = %d, want exactly 1 cached probe: %#v", probes, runner.calls)
+			}
+		})
 	}
 }
