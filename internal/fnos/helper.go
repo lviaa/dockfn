@@ -36,7 +36,18 @@ type ExecRunner struct{}
 func (ExecRunner) Run(ctx context.Context, directory, name string, arguments ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, name, arguments...)
 	command.Dir = directory
-	command.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	// Keep the minimal allow-list, but always provide a writable HOME: newer
+	// fnpack builds resolve a user config directory via os.UserConfigDir()
+	// and abort with "$XDG_CONFIG_HOME and $HOME are not defined" when the
+	// environment has neither. The helper runs as root (native privilege),
+	// so the parent HOME is reused when usable and /root is a safe fallback.
+	environment := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	if home := os.Getenv("HOME"); filepath.IsAbs(home) {
+		environment = append(environment, "HOME="+home)
+	} else {
+		environment = append(environment, "HOME=/root")
+	}
+	command.Env = environment
 	output, err := command.CombinedOutput()
 	if len(output) > 64<<10 {
 		output = output[:64<<10]

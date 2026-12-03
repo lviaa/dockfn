@@ -617,3 +617,25 @@ func TestHelperClearsDiagnosticsThroughFixedEndpoint(t *testing.T) {
 		t.Fatalf("last discovery report was retained: %v", err)
 	}
 }
+
+func TestExecRunnerProvidesWritableHome(t *testing.T) {
+	output, err := ExecRunner{}.Run(context.Background(), t.TempDir(), "/bin/sh", "-c", `printf 'HOME=%s\nPATH=%s\n' "$HOME" "${PATH%%:*}"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := ""
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		if value, found := strings.CutPrefix(line, "HOME="); found {
+			home = value
+		}
+	}
+	if !filepath.IsAbs(home) {
+		t.Fatalf("expected absolute HOME in child environment, got %q", home)
+	}
+	if home != "/root" && home != os.Getenv("HOME") {
+		t.Fatalf("expected inherited or fallback HOME, got %q", home)
+	}
+	if !strings.Contains(string(output), "PATH=/usr/local/sbin") {
+		t.Fatalf("expected allow-listed PATH, got %q", output)
+	}
+}
