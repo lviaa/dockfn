@@ -110,6 +110,7 @@ x86_64 FPK 已在真实 fnOS 设备完成安装和核心功能验证。ARM64 FPK
 - [0.1.1 发布说明](docs/releases/v0.1.1.md)
 - [0.1.2 发布说明](docs/releases/v0.1.2.md)
 - [0.1.3 发布说明](docs/releases/v0.1.3.md)
+- [0.1.4 发布说明](docs/releases/v0.1.4.md)
 
 ## 许可证
 

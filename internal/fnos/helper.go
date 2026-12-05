@@ -36,7 +36,18 @@ type ExecRunner struct{}
 func (ExecRunner) Run(ctx context.Context, directory, name string, arguments ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, name, arguments...)
 	command.Dir = directory
-	command.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	// Keep the minimal allow-list, but always provide an absolute HOME: newer
+	// fnpack builds resolve a user config directory via os.UserConfigDir()
+	// and abort with "$XDG_CONFIG_HOME and $HOME are not defined" when the
+	// environment has neither. The helper runs as root (native privilege),
+	// so reuse an absolute parent HOME and fall back to /root otherwise.
+	environment := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	if home := os.Getenv("HOME"); filepath.IsAbs(home) {
+		environment = append(environment, "HOME="+home)
+	} else {
+		environment = append(environment, "HOME=/root")
+	}
+	command.Env = environment
 	output, err := command.CombinedOutput()
 	if len(output) > 64<<10 {
 		output = output[:64<<10]
@@ -59,7 +70,31 @@ type Helper struct {
 	ReadProcessCgroup           func(int) ([]byte, error)
 	ReadPIDNamespace            func(int) (string, error)
 	CommandTimeout              time.Duration
-	mu                          sync.Mutex
+	// fnpack 1.3+ signs with an imported developer certificate by default and
+	// fails with "no signing certificate configured" when none exists, while
+	// fnpack 1.2.x rejects an unknown --nosign flag. Generated entry shells are
+	// always local-only packages, which is the documented --nosign use case,
+	// so cache the result of a successful probe and pass --nosign when supported.
+	fnpackProbed bool
+	fnpackNoSign bool
+	mu           sync.Mutex
+}
+
+// fnpackBuildArguments runs under h.mu during install and update. Failed
+// probes leave the capability unknown so a later request can retry.
+func (h *Helper) fnpackBuildArguments(ctx context.Context, source string) []string {
+	arguments := []string{"build", "-d", source}
+	if !h.fnpackProbed {
+		output, err := h.runner().Run(ctx, "", h.Fnpack, "build", "--help")
+		if err == nil {
+			h.fnpackNoSign = strings.Contains(string(output), "--nosign")
+			h.fnpackProbed = true
+		}
+	}
+	if h.fnpackNoSign {
+		arguments = append(arguments, "--nosign")
+	}
+	return arguments
 }
 
 // WebProbeResult is the bounded, read-only metadata collected from one local
@@ -211,7 +246,7 @@ func (h *Helper) install(ctx context.Context, action string, input actionRequest
 		return actionResponse{}, err
 	}
 	stage = "fnpack-build"
-	output, runErr := h.runner().Run(ctx, outputDir, h.Fnpack, "build", "-d", source)
+	output, runErr := h.runner().Run(ctx, outputDir, h.Fnpack, h.fnpackBuildArguments(ctx, source)...)
 	if runErr != nil {
 		return actionResponse{}, fmt.Errorf("fnpack build failed: %s", redact(output))
 	}

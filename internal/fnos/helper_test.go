@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,21 +23,36 @@ import (
 )
 
 type helperRunner struct {
-	mu                 sync.Mutex
-	registrations      map[string]registration
-	calls              []string
-	failNewInstall     bool
-	failRestoreInstall bool
-	artifactNames      []string
+	mu                   sync.Mutex
+	registrations        map[string]registration
+	calls                []string
+	failNewInstall       bool
+	failRestoreInstall   bool
+	artifactNames        []string
+	fnpackSupportsNoSign bool
 }
 
-func (r *helperRunner) Run(_ context.Context, directory, name string, arguments ...string) ([]byte, error) {
+func (r *helperRunner) Run(ctx context.Context, directory, name string, arguments ...string) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, filepath.Base(name)+" "+strings.Join(arguments, " "))
 	switch filepath.Base(name) {
 	case "fnpack":
-		source := arguments[len(arguments)-1]
+		if len(arguments) > 0 && arguments[len(arguments)-1] == "--help" {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if r.fnpackSupportsNoSign {
+				return []byte("Flags:\n      --nosign             Skip package signing. For local debugging only."), nil
+			}
+			return []byte("Flags:\n  -d, --directory string   Directory of the application source"), nil
+		}
+		source := ""
+		for i, argument := range arguments {
+			if argument == "-d" && i+1 < len(arguments) {
+				source = arguments[i+1]
+			}
+		}
 		manifest, err := os.ReadFile(filepath.Join(source, "manifest"))
 		if err != nil {
 			return nil, err
@@ -615,5 +631,85 @@ func TestHelperClearsDiagnosticsThroughFixedEndpoint(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(reportDirectory, "last-discovery.json")); !os.IsNotExist(err) {
 		t.Fatalf("last discovery report was retained: %v", err)
+	}
+}
+
+func TestExecRunnerProvidesHome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the fnOS helper uses a Linux child environment")
+	}
+	absoluteHome := t.TempDir()
+	for _, test := range []struct{ name, parent, want string }{
+		{"absolute", absoluteHome, absoluteHome},
+		{"unset", "", "/root"},
+		{"relative", "relative-home", "/root"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("HOME", test.parent)
+			output, err := ExecRunner{}.Run(context.Background(), t.TempDir(), "/bin/sh", "-c", `printf 'HOME=%s\nPATH=%s\n' "$HOME" "${PATH%%:*}"`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "HOME=" + test.want + "\nPATH=/usr/local/sbin\n"; string(output) != want {
+				t.Fatalf("child environment = %q, want %q", output, want)
+			}
+		})
+	}
+}
+
+func TestHelperPassesNoSignOnlyWhenFnpackSupportsIt(t *testing.T) {
+	tests := []struct {
+		name       string
+		supports   bool
+		wantNoSign bool
+	}{
+		{name: "fnpack 1.3+ supports --nosign", supports: true, wantNoSign: true},
+		{name: "fnpack 1.2.x rejects unknown flags", supports: false, wantNoSign: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			helper, spec, relative, runner := helperFixtureWithAppName(t, "dkfn.fn16t-bt")
+			runner.fnpackSupportsNoSign = test.supports
+			helper.DesktopEntryVerifier = func(string, string, app.AppSpec) error { return nil }
+			if _, err := helper.install(context.Background(), "install", actionRequest{
+				AppName: spec.AppName, SourceRelative: relative,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			buildCalls := 0
+			for _, call := range runner.calls {
+				if strings.HasPrefix(call, "fnpack build") && !strings.HasSuffix(call, " --help") {
+					buildCalls++
+					if hasNoSign := strings.HasSuffix(call, " --nosign"); hasNoSign != test.wantNoSign {
+						t.Fatalf("build call %q: --nosign present = %v, want %v", call, hasNoSign, test.wantNoSign)
+					}
+				}
+			}
+			if buildCalls != 1 {
+				t.Fatalf("build calls = %d, want 1: %#v", buildCalls, runner.calls)
+			}
+			helper.fnpackBuildArguments(context.Background(), relative)
+			probes := 0
+			for _, call := range runner.calls {
+				if call == "fnpack build --help" {
+					probes++
+				}
+			}
+			if probes != 1 {
+				t.Fatalf("--nosign capability probes = %d, want exactly 1 cached probe: %#v", probes, runner.calls)
+			}
+		})
+	}
+}
+
+func TestHelperRetriesCancelledFnpackProbe(t *testing.T) {
+	runner := &helperRunner{fnpackSupportsNoSign: true}
+	helper := &Helper{Fnpack: "fnpack", Runner: runner}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	helper.fnpackBuildArguments(ctx, "source")
+	arguments := helper.fnpackBuildArguments(context.Background(), "source")
+	if arguments[len(arguments)-1] != "--nosign" || len(runner.calls) != 2 {
+		t.Fatalf("arguments = %v, fnpack calls = %v, want --nosign after retrying the probe", arguments, runner.calls)
 	}
 }
