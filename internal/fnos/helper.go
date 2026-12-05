@@ -36,11 +36,11 @@ type ExecRunner struct{}
 func (ExecRunner) Run(ctx context.Context, directory, name string, arguments ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, name, arguments...)
 	command.Dir = directory
-	// Keep the minimal allow-list, but always provide a writable HOME: newer
+	// Keep the minimal allow-list, but always provide an absolute HOME: newer
 	// fnpack builds resolve a user config directory via os.UserConfigDir()
 	// and abort with "$XDG_CONFIG_HOME and $HOME are not defined" when the
 	// environment has neither. The helper runs as root (native privilege),
-	// so the parent HOME is reused when usable and /root is a safe fallback.
+	// so reuse an absolute parent HOME and fall back to /root otherwise.
 	environment := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
 	if home := os.Getenv("HOME"); filepath.IsAbs(home) {
 		environment = append(environment, "HOME="+home)
@@ -74,21 +74,23 @@ type Helper struct {
 	// fails with "no signing certificate configured" when none exists, while
 	// fnpack 1.2.x rejects an unknown --nosign flag. Generated entry shells are
 	// always local-only packages, which is the documented --nosign use case,
-	// so probe the installed flag set once and pass --nosign when supported.
-	fnpackProbeOnce sync.Once
-	fnpackNoSign    bool
-	mu              sync.Mutex
+	// so cache the result of a successful probe and pass --nosign when supported.
+	fnpackProbed bool
+	fnpackNoSign bool
+	mu           sync.Mutex
 }
 
-// fnpackBuildArguments returns the build argument list for the installed
-// fnpack. The probe failure path keeps the historical argument list so older
-// fnpack releases behave exactly as before.
+// fnpackBuildArguments runs under h.mu during install and update. Failed
+// probes leave the capability unknown so a later request can retry.
 func (h *Helper) fnpackBuildArguments(ctx context.Context, source string) []string {
 	arguments := []string{"build", "-d", source}
-	h.fnpackProbeOnce.Do(func() {
+	if !h.fnpackProbed {
 		output, err := h.runner().Run(ctx, "", h.Fnpack, "build", "--help")
-		h.fnpackNoSign = err == nil && strings.Contains(string(output), "--nosign")
-	})
+		if err == nil {
+			h.fnpackNoSign = strings.Contains(string(output), "--nosign")
+			h.fnpackProbed = true
+		}
+	}
 	if h.fnpackNoSign {
 		arguments = append(arguments, "--nosign")
 	}

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,13 +32,16 @@ type helperRunner struct {
 	fnpackSupportsNoSign bool
 }
 
-func (r *helperRunner) Run(_ context.Context, directory, name string, arguments ...string) ([]byte, error) {
+func (r *helperRunner) Run(ctx context.Context, directory, name string, arguments ...string) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, filepath.Base(name)+" "+strings.Join(arguments, " "))
 	switch filepath.Base(name) {
 	case "fnpack":
 		if len(arguments) > 0 && arguments[len(arguments)-1] == "--help" {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if r.fnpackSupportsNoSign {
 				return []byte("Flags:\n      --nosign             Skip package signing. For local debugging only."), nil
 			}
@@ -630,25 +634,26 @@ func TestHelperClearsDiagnosticsThroughFixedEndpoint(t *testing.T) {
 	}
 }
 
-func TestExecRunnerProvidesWritableHome(t *testing.T) {
-	output, err := ExecRunner{}.Run(context.Background(), t.TempDir(), "/bin/sh", "-c", `printf 'HOME=%s\nPATH=%s\n' "$HOME" "${PATH%%:*}"`)
-	if err != nil {
-		t.Fatal(err)
+func TestExecRunnerProvidesHome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the fnOS helper uses a Linux child environment")
 	}
-	home := ""
-	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
-		if value, found := strings.CutPrefix(line, "HOME="); found {
-			home = value
-		}
-	}
-	if !filepath.IsAbs(home) {
-		t.Fatalf("expected absolute HOME in child environment, got %q", home)
-	}
-	if home != "/root" && home != os.Getenv("HOME") {
-		t.Fatalf("expected inherited or fallback HOME, got %q", home)
-	}
-	if !strings.Contains(string(output), "PATH=/usr/local/sbin") {
-		t.Fatalf("expected allow-listed PATH, got %q", output)
+	absoluteHome := t.TempDir()
+	for _, test := range []struct{ name, parent, want string }{
+		{"absolute", absoluteHome, absoluteHome},
+		{"unset", "", "/root"},
+		{"relative", "relative-home", "/root"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("HOME", test.parent)
+			output, err := ExecRunner{}.Run(context.Background(), t.TempDir(), "/bin/sh", "-c", `printf 'HOME=%s\nPATH=%s\n' "$HOME" "${PATH%%:*}"`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "HOME=" + test.want + "\nPATH=/usr/local/sbin\n"; string(output) != want {
+				t.Fatalf("child environment = %q, want %q", output, want)
+			}
+		})
 	}
 }
 
@@ -683,6 +688,7 @@ func TestHelperPassesNoSignOnlyWhenFnpackSupportsIt(t *testing.T) {
 			if buildCalls != 1 {
 				t.Fatalf("build calls = %d, want 1: %#v", buildCalls, runner.calls)
 			}
+			helper.fnpackBuildArguments(context.Background(), relative)
 			probes := 0
 			for _, call := range runner.calls {
 				if call == "fnpack build --help" {
@@ -693,5 +699,17 @@ func TestHelperPassesNoSignOnlyWhenFnpackSupportsIt(t *testing.T) {
 				t.Fatalf("--nosign capability probes = %d, want exactly 1 cached probe: %#v", probes, runner.calls)
 			}
 		})
+	}
+}
+
+func TestHelperRetriesCancelledFnpackProbe(t *testing.T) {
+	runner := &helperRunner{fnpackSupportsNoSign: true}
+	helper := &Helper{Fnpack: "fnpack", Runner: runner}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	helper.fnpackBuildArguments(ctx, "source")
+	arguments := helper.fnpackBuildArguments(context.Background(), "source")
+	if arguments[len(arguments)-1] != "--nosign" || len(runner.calls) != 2 {
+		t.Fatalf("arguments = %v, fnpack calls = %v, want --nosign after retrying the probe", arguments, runner.calls)
 	}
 }
